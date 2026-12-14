@@ -311,20 +311,40 @@ do
         precedences = _accum_0
       end
       table.sort(precedences)
-      self.p = nil
-      for _index_0 = 1, #precedences do
-        local p = precedences[_index_0]
-        local _list_1 = by_precedence[p]
-        for _index_1 = 1, #_list_1 do
-          local pattern = _list_1[_index_1]
-          if self.p then
-            self.p = self.p + pattern
-          else
-            self.p = pattern
+      local patterns
+      do
+        local _accum_0 = { }
+        local _len_0 = 1
+        for _index_0 = 1, #precedences do
+          local p = precedences[_index_0]
+          local _list_1 = by_precedence[p]
+          for _index_1 = 1, #_list_1 do
+            local pattern = _list_1[_index_1]
+            _accum_0[_len_0] = pattern
+            _len_0 = _len_0 + 1
           end
         end
+        patterns = _accum_0
       end
-      self.p = self.p or P(-1)
+      while #patterns > 1 do
+        do
+          local _accum_0 = { }
+          local _len_0 = 1
+          for i = 1, #patterns, 2 do
+            do
+              local right = patterns[i + 1]
+              if right then
+                _accum_0[_len_0] = patterns[i] + right
+              else
+                _accum_0[_len_0] = patterns[i]
+              end
+            end
+            _len_0 = _len_0 + 1
+          end
+          patterns = _accum_0
+        end
+      end
+      self.p = patterns[1] or P(-1)
       self.parsed_routes = parsed_routes
     end,
     build_route = function(self, path, responder, name)

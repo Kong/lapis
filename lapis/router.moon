@@ -229,15 +229,19 @@ class Router
     precedences = [k for k in pairs by_precedence]
     table.sort precedences
 
-    @p = nil
-    for p in *precedences
-      for pattern in *by_precedence[p]
-        if @p
-          @p += pattern
+    -- Combine the patterns pairwise into a balanced tree. LPeg copies both
+    -- operands on each `+`, so a left fold allocates memory quadratic in the
+    -- number of routes. Ordered choice is associative, so the match order
+    -- does not change.
+    patterns = [pattern for p in *precedences for pattern in *by_precedence[p]]
+    while #patterns > 1
+      patterns = for i=1, #patterns, 2
+        if right = patterns[i + 1]
+          patterns[i] + right
         else
-          @p = pattern
+          patterns[i]
 
-    @p or= P -1
+    @p = patterns[1] or P -1
     @parsed_routes = parsed_routes
   
   build_route: (path, responder, name) =>

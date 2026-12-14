@@ -424,6 +424,25 @@ describe "route precedence", ->
     out = r\resolve "/hey"
     assert.same { { slug1: "hey" }, "/:slug1" }, out
 
+  it "preserves declare order in a large router", ->
+    -- an odd count exercises the unpaired pattern in the pairwise merge
+    routes = { "/*" }
+    for i=1,301
+      table.insert routes, "/:slug#{i}"
+      table.insert routes, "/static/#{i}"
+
+    r = build_router routes
+
+    out = r\resolve "/hey"
+    assert.same { { slug1: "hey" }, "/:slug1" }, out
+
+    for i=1,301
+      out = r\resolve "/static/#{i}"
+      assert.same { {}, "/static/#{i}" }, out
+
+    out = r\resolve "/whoa/zone"
+    assert.same { { splat: "whoa/zone" }, "/*" }, out
+
   it "more specific takes precedence", ->
     pending "todo"
     r = build_router {
