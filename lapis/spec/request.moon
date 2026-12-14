@@ -1,5 +1,6 @@
 unpack = unpack or table.unpack
 
+
 normalize_headers = do
   normalize = (header) ->
     header\lower!\gsub "-", "_"
@@ -39,10 +40,13 @@ extract_cookies = (response_headers) ->
 
 
 -- returns the result of request using app
--- mock_request App, "/hello"
--- mock_request App, "/hello", { host: "leafo.net" }
-mock_request = (app_cls, url, opts={}) ->
+-- simulate_request App, "/hello"
+-- simulate_request App, "/hello", { host: "leafo.net" }
+simulate_request = (app_cls, url, opts={}) ->
   stack = require "lapis.spec.stack"
+  import gettime from require("socket")
+
+  start_time = gettime!
 
   import parse_query_string, encode_query_string from require "lapis.util"
   import insert, concat from table
@@ -148,15 +152,19 @@ mock_request = (app_cls, url, opts={}) ->
 
     header: out_headers
 
-    now: -> os.time! -- note that the resolution here does not match what nginx generates
+    now: -> gettime!
 
-    update_time: -> os.time!
-    time: -> os.time!
+    update_time: -> gettime!
+    time: -> gettime!
 
     -- This is a bit hacky: We use the init phase to force pgmoon to default to
     -- using luasocket for the nginx socket, as we don't support the full
     -- cosocket protocol here. This should otherwise have no effect on your app
     get_phase: -> "init"
+
+    -- explicit marker so code can detect it's running under a simulated
+    -- request instead of real nginx (see lapis.nginx.is_simulate)
+    _lapis_simulate: true
 
     ctx: { }
 
@@ -178,6 +186,8 @@ mock_request = (app_cls, url, opts={}) ->
         return headers[header_name]
 
     req: {
+      start_time: -> start_time
+
       read_body: ->
       get_body_data: -> opts.body or opts.post and encode_query_string(opts.post) or nil
       get_headers: -> headers
@@ -249,18 +259,18 @@ mock_request = (app_cls, url, opts={}) ->
   response.status or 200, body, out_headers
 
 assert_request = (...) ->
-  res = {mock_request ...}
+  res = {simulate_request ...}
 
   if res[1] == 500
     assert false, "Request failed: " .. res[2]
 
   unpack res
 
--- returns the result of running fn in the context of a mocked request
--- mock_action App, -> "hello"
--- mock_action App, "/path", -> "hello"
--- mock_action App, "/path", { host: "leafo.net"}, -> "hello"
-mock_action = (app_cls, url, opts, fn) ->
+-- returns the result of running fn in the context of a simulated request
+-- simulate_action App, -> "hello"
+-- simulate_action App, "/path", -> "hello"
+-- simulate_action App, "/path", { host: "leafo.net"}, -> "hello"
+simulate_action = (app_cls, url, opts, fn) ->
   if type(url) == "function" and opts == nil
     fn = url
     url = "/"
@@ -269,6 +279,9 @@ mock_action = (app_cls, url, opts, fn) ->
   if type(opts) == "function" and fn == nil
     fn = opts
     opts = {}
+
+  unless type(url) == "string"
+    error "simulate_action: url must be a string, got #{type url}"
 
   local ret
   handler = (...) ->
@@ -282,15 +295,36 @@ mock_action = (app_cls, url, opts, fn) ->
   assert_request A, url, opts
   unpack ret
 
--- creates a reuest object and returns it
+-- creates a request object and returns it
 stub_request = (app_cls, url="/", opts={}) ->
   local stub
 
   app = app_cls!
   app.dispatch = (req, res) =>
     stub = @.Request @, req, res
+    support = stub.__class.support
+    support.add_params stub, stub.req.params_get, "GET"
+    support.add_params stub, stub.req.params_post, "POST"
+    if opts.params
+      support.add_params stub, opts.params
 
-  mock_request app, url, opts
+    -- eagerly resolve lazy req fields while ngx mock is still on stack
+    stub.req.parsed_url
+    stub.req.method
+    stub.req.scheme
+    stub.req.port
+    stub.req.headers
+    stub.req.request_uri
+
+  simulate_request app, url, opts
   stub
 
-{ :mock_request, :assert_request, :normalize_headers, :mock_action, :stub_request, :extract_cookies }
+{
+  :simulate_request, :simulate_action
+  :assert_request, :stub_request
+  :normalize_headers, :extract_cookies
+
+  -- deprecated aliases for backwards compatibility
+  mock_request: simulate_request
+  mock_action: simulate_action
+}

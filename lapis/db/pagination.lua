@@ -241,13 +241,16 @@ end
 local OrderedPaginator
 do
   local _class_0
-  local valid_orders
   local _parent_0 = Paginator
+  local valid_orders
   local _base_0 = {
     order = "ASC",
     per_page = 10,
-    each_page = function(self)
-      local tuple = { }
+    each_page = function(self, ...)
+      local tuple = {
+        nil,
+        ...
+      }
       return function()
         tuple = {
           self:get_page(unpack(tuple, 2))

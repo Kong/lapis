@@ -57,6 +57,71 @@ tests = {
     }
   }
 
+  -- + is decoded as space, matching ngx.decode_args
+  {
+    -> util.parse_query_string "q=hello+world&a+b=c&plus=%2B"
+    {
+      {"q", "hello world"}
+      {"a b", "c"}
+      {"plus", "+"}
+      q: "hello world"
+      "a b": "c"
+      plus: "+"
+    }
+  }
+
+  -- values may contain =, parsing continues after them
+  {
+    -> util.parse_query_string "sig=abc==&page=2&eq=a=b"
+    {
+      {"sig", "abc=="}
+      {"page", "2"}
+      {"eq", "a=b"}
+      sig: "abc=="
+      page: "2"
+      eq: "a=b"
+    }
+  }
+
+  -- empty keys and empty segments are skipped
+  {
+    -> util.parse_query_string "h&=x&&k="
+    {
+      {"h"}
+      {"k", ""}
+      h: true
+      k: ""
+    }
+  }
+
+  {
+    -> util.parse_query_string "?a=b"
+    {
+      {"a", "b"}
+      a: "b"
+    }
+  }
+
+  {
+    -> util.parse_query_string ""
+    nil
+  }
+
+  {
+    -> util.parse_query_string "&="
+    nil
+  }
+
+  {
+    -> util.unescape nil
+    ""
+  }
+
+  {
+    -> util.unescape "a+b%2B%2b"
+    "a+b++"
+  }
+
   {
     -> util.underscore "ManifestRocks"
     "manifest_rocks"
@@ -75,6 +140,11 @@ tests = {
   {
     -> util.underscore "whats_up"
     "whats__up" -- TODO: fix
+  }
+
+  {
+    -> util.underscore "HelloWORLD"
+    "hello"
   }
 
   {
@@ -99,7 +169,53 @@ tests = {
         "hello[hole]": "wor=ld"
       }
 
-    "dad=day&hello%5bhole%5d=wor%3dld"
+    "dad=day&hello%5Bhole%5D=wor%3Dld"
+  }
+
+  -- escape matches the output of ngx.escape_uri
+  {
+    -> util.escape "Hello, World!"
+    "Hello%2C%20World!"
+  }
+
+  {
+    -> util.escape "~-._!*'()"
+    "~-._!*'()"
+  }
+
+  {
+    -> util.escape "a b&c=d/e?f#g%"
+    "a%20b%26c%3Dd%2Fe%3Ff%23g%25"
+  }
+
+  {
+    -> util.escape "こんにちは"
+    "%E3%81%93%E3%82%93%E3%81%AB%E3%81%A1%E3%81%AF"
+  }
+
+  {
+    -> util.escape 55
+    "55"
+  }
+
+  {
+    -> util.escape nil
+    ""
+  }
+
+  {
+    -> util.escape false
+    ""
+  }
+
+  {
+    -> util.escape true
+    "true"
+  }
+
+  {
+    -> util.unescape util.escape "a b/こ!%"
+    "a b/こ!%"
   }
 
   {
@@ -153,6 +269,50 @@ tests = {
       }
 
     '{"nothing":null}'
+  }
+
+  { -- encoding empty array with array_mt
+    ->
+      util.to_json {
+        items: setmetatable {}, json.array_mt
+      }
+    '{"items":[]}'
+  }
+
+  { -- encoding non-empty array with array_mt
+    ->
+      util.to_json {
+        items: setmetatable {1, 2, 3}, json.array_mt
+      }
+    '{"items":[1,2,3]}'
+  }
+
+  { -- encoding top-level empty array with array_mt
+    ->
+      util.to_json setmetatable({}, json.array_mt)
+    '[]'
+  }
+
+  { -- stripping recursive references
+    ->
+      t = { color: "blue" }
+      t.self = t
+      t.child = { parent: t, height: 10 }
+      json.decode util.to_json t
+    {
+      color: "blue"
+      child: { height: 10 }
+    }
+  }
+
+  { -- encoding a table used more than once
+    ->
+      shared = { 1, 2 }
+      json.decode util.to_json { a: shared, b: { c: shared } }
+    {
+      a: { 1, 2 }
+      b: { c: { 1, 2 } }
+    }
   }
 
   {
@@ -253,6 +413,28 @@ tests = {
         __utmb: '163024063.1.10.1367341173'
         __utmc: '163024063'
       }
+  }
+
+  {
+    -> util.parse_cookie_string "a=1;b=2;;c=x=y; d=%20z; junk;=empty; e f=g"
+    {
+      a: "1"
+      b: "2"
+      c: "x=y"
+      d: " z"
+      "": "empty"
+      "e f": "g"
+    }
+  }
+
+  {
+    -> util.parse_cookie_string "a=1;b"
+    { a: "1" }
+  }
+
+  {
+    -> util.parse_cookie_string nil
+    {}
   }
 
   {
@@ -409,6 +591,8 @@ describe "lapis.util", ->
   it "should singularize words", ->
     words = {
       {"banks", "bank"}
+      {"some_children", "some_child"}
+      {"BIG-PEOPLE", "BIG-PERSON"}
       {"chemists", "chemist"}
       {"hospitals", "hospital"}
       {"letters", "letter"}
@@ -443,6 +627,23 @@ describe "lapis.util", ->
 
     for {plural, single} in *words
       assert.same single, util.singularize plural
+
+  it "parses long cookie string without = in linear time", ->
+    start = os.clock!
+    assert.same {}, util.parse_cookie_string string.rep "a", 100000
+    assert.same {}, util.parse_cookie_string string.rep ";", 100000
+    assert.true os.clock! - start < 1
+
+  it "underscores long string without lowercase in linear time", ->
+    start = os.clock!
+    assert.same "", util.underscore string.rep "A", 100000
+    assert.true os.clock! - start < 1
+
+  it "singularizes long string not ending in a word in linear time", ->
+    str = string.rep("a", 100000) .. "!"
+    start = os.clock!
+    assert.same str, util.singularize str
+    assert.true os.clock! - start < 1
 
 
 describe "lapis.util.utf8", ->

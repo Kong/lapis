@@ -197,7 +197,7 @@ build_request = function(unlazy)
     local t = lazy_tbl({ }, ngx_req)
     if unlazy then
       for k in pairs(ngx_req) do
-        local _ = t[k]
+        local _scrap_0 = t[k]
       end
     end
     return t
@@ -238,8 +238,26 @@ dispatch = function(app)
   run_after_dispatch()
   return res
 end
+local is_simulate
+is_simulate = function()
+  return not not (ngx and ngx._lapis_simulate)
+end
+local timer_at
+timer_at = function(delay, fn, ...)
+  local callback
+  callback = function(_premature, fn, ...)
+    local success, err = pcall(fn, _premature, ...)
+    run_after_dispatch()
+    if not success then
+      error(err)
+    end
+  end
+  return ngx.timer.at(delay, callback, fn, ...)
+end
 return {
   build_request = build_request,
   build_response = build_response,
-  dispatch = dispatch
+  dispatch = dispatch,
+  timer_at = timer_at,
+  is_simulate = is_simulate
 }

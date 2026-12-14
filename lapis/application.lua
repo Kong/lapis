@@ -166,6 +166,7 @@ do
         do
           local _with_0 = r
           _with_0.route_name = name
+          _with_0.route_pattern = path
           support.add_params(r, r.req.params_get, "GET")
           support.add_params(r, r.req.params_post, "POST")
           support.add_params(r, params, "url_params")
@@ -288,10 +289,16 @@ do
       end)
     end,
     default_route = function(self)
-      if self.req.parsed_url.path:match("./$") then
-        local stripped = self.req.parsed_url.path:match("^(.+)/+$")
+      local path = self.req.parsed_url.path
+      if path:match("./$") then
+        if path:match("//$") then
+          path = (path:match("^(.*[^/])/+$") or "") .. "/"
+        else
+          path = (path:gsub("/$", ""))
+        end
+        path = path:gsub("^/+", "/")
         return {
-          redirect_to = self:build_url(stripped, {
+          redirect_to = self:build_url(path, {
             query = self.req.parsed_url.query
           }),
           status = 301
@@ -340,7 +347,6 @@ do
       tbl = name
       name = nil
     end
-    local class_fields = { }
     local cls = lua.class(name or "ExtendedApplication", tbl, self)
     return cls, cls.__base
   end
@@ -481,17 +487,15 @@ end
 local json_params
 json_params = function(fn)
   return function(self, ...)
-    do
-      local content_type = self.req.headers["content-type"]
-      if content_type then
-        if string.find(content_type:lower(), "application/json", nil, true) then
-          local body = self.req:read_body_as_string()
-          local success, obj_or_err = pcall(function()
-            return json.decode(body)
-          end)
-          if success then
-            self.__class.support.add_params(self, obj_or_err, "json")
-          end
+    local content_type = self.req.headers["content-type"]
+    if type(content_type) == "string" then
+      if string.find(content_type:lower(), "application/json", nil, true) then
+        local body = self.req:read_body_as_string()
+        local success, obj_or_err = pcall(function()
+          return json.decode(body)
+        end)
+        if success then
+          self.__class.support.add_params(self, obj_or_err, "json")
         end
       end
     end

@@ -1,3 +1,6 @@
+-- load generator templates while in the project directory, the generate
+-- tests run in a temporary directory where this checkout isn't on the path
+require "lapis.cmd.templates.spec"
 
 nginx = require "lapis.cmd.nginx"
 
@@ -22,6 +25,16 @@ hello: ${{some_var}}]]
     assert.same [[
 env LAPIS_ENVIRONMENT;
 hello: what's up]], compiled
+
+  it "looks up nested config values with dot syntax", ->
+    tpl = [[
+nested: ${{outer.inner}}]]
+
+    compiled = nginx.compile_config tpl, { outer: { inner: "value" } }
+
+    assert.same [[
+env LAPIS_ENVIRONMENT;
+nested: value]], compiled
 
   it "compies config with variable that doesn't exist", ->
     tpl = [[
@@ -110,23 +123,31 @@ describe "lapis.cmd.actions", ->
     command = get_command "wazzupf2323"
     assert.same nil, command
 
+  it "parses migrate --statement-timeout", ->
+    parser = command_runner\build_parser!
+    args = assert parser\parse {"migrate", "--statement-timeout", "5s"}
+    assert.same "5s", args.statement_timeout
+
   it "executes help", ->
     local exit_status
 
     stub(os, "exit").invokes (status) ->
       exit_status = status
-      coroutine.yield "os.exit"
+      error "os.exit"
 
     output = {}
 
     s_print = stub(_G, "print").invokes (...) ->
       table.insert output, table.concat {...}, "\t"
 
-    assert.same "os.exit", coroutine.wrap(-> execute {"help"})!
+    success, err = pcall -> execute {"help"}
     print\revert!
+    os.exit\revert!
 
     output = table.concat output, "\n"
 
+    assert.falsy success
+    assert.truthy err\match "os.exit"
     assert.same 0, exit_status
     assert output\match "Options:"
 
@@ -190,10 +211,11 @@ describe "lapis.cmd.actions.execute", ->
       assert.same "wow", res.environment
 
     it "fails with double env", ->
-      assert.has_error(
-        -> cmd.execute { "--environment=umm", "debug", "wow" }
-        "You tried to set the environment twice. Use either --environment or the environment argument, not both"
-      )
+      expected = "You tried to set the environment twice. Use either --environment or the environment argument, not both"
+      success, err = pcall -> cmd.execute { "--environment=umm", "debug", "wow" }
+
+      assert.falsy success
+      assert.truthy err\find expected, 1, true
 
   describe "new", ->
     before_each ->
@@ -268,6 +290,34 @@ describe "lapis.cmd.actions.execute", ->
       cmd.execute { "generate", "spec", "models.things", "--moonscript" }
       assert_files { "spec/models/things_spec.moon" }
 
+    describe "generated spec files run", ->
+      -- runs the top level of the generated file, which loads its
+      -- dependencies, with a describe that doesn't run the tests
+      import read_file from require "lapis.cmd.path"
+      import setfenv from require "lapis.util.fenv"
+
+      run_generated = (code) ->
+        env = setmetatable { describe: -> }, __index: _G
+        fn = assert (loadstring or load) code
+        setfenv fn, env
+
+        -- model specs load the app's models module, which doesn't exist here
+        old_models = package.loaded.models
+        package.loaded.models = setmetatable {}, __index: -> {}
+        ok, err = pcall fn
+        package.loaded.models = old_models
+        assert ok, err
+
+      for spec_type in *{"models", "applications", "helpers"}
+        it "#{spec_type} in lua", ->
+          cmd.execute { "generate", "spec", "#{spec_type}.things", "--type", spec_type, "--lua" }
+          run_generated read_file "spec/#{spec_type}/things_spec.lua"
+
+        it "#{spec_type} in moonscript", ->
+          cmd.execute { "generate", "spec", "#{spec_type}.things", "--type", spec_type, "--moonscript" }
+          moonscript = require "moonscript.base"
+          run_generated assert moonscript.to_lua read_file "spec/#{spec_type}/things_spec.moon"
+
     it "lapis generate migration in lua", ->
       cmd.execute { "generate", "migration", "--lua" }
       cmd.execute { "generate", "migration", "--lua" } -- appends a new migration
@@ -328,5 +378,3 @@ describe "lapis.cmd.util", ->
       "new"
       "dad"
     }, args
-
-

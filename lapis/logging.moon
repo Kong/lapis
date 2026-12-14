@@ -14,17 +14,26 @@ config = require("lapis.config").get!
 
 local *
 
-flatten_params_helper = (params, out = {}, sep= ", ")->
+max_flatten_depth = 5
+
+flatten_params_helper = (params, out = {}, sep= ", ", depth=1)->
   return {"{}"} unless params
+
+  if depth > max_flatten_depth
+    insert out, "{ ... }"
+    return out
 
   insert out, "{ "
   for k,v in pairs params
     insert out, tostring k
     insert out, ": "
-    if type(v) == "table"
-      flatten_params v, out
-    else
-      insert out, ("%q")\format v
+    switch type v
+      when "table"
+        flatten_params_helper v, out, sep, depth + 1
+      when "string"
+        insert out, ("%q")\format v
+      else
+        insert out, tostring v
     insert out, sep
 
   -- remove last ", "
@@ -54,6 +63,9 @@ query = do
       _print log_tpl_time\format prefix, "%.2fms"\format(duration * 1000), query
     else
       _print log_tpl\format prefix, query
+
+db_connection = (db, pgmoon, success, connect_err) ->
+  -- this is designed to be overwritten to add logging on new db connections
 
 request = (r) ->
   l = config.logging
@@ -102,6 +114,10 @@ start_server = (port, environment_name) ->
   if environment_name
     print colors("%{bright}%{yellow}Environment: #{environment_name}%{reset}")
 
-{ :request, :query, :migration, :migration_summary, :notice, :flatten_params,
-  :start_server, :set_print }
+{
+  :request
+  :query, :db_connection, :migration, :migration_summary, :notice
+
+  :flatten_params, :start_server, :set_print
+}
 

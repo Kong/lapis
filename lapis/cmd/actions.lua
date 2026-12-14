@@ -1,5 +1,8 @@
-local parse_flags
-parse_flags = require("lapis.cmd.util").parse_flags
+local parse_flags, package_searchpath
+do
+  local _obj_0 = require("lapis.cmd.util")
+  parse_flags, package_searchpath = _obj_0.parse_flags, _obj_0.package_searchpath
+end
 local colors = require("ansicolors")
 local unpack = unpack or table.unpack
 local default_language
@@ -34,9 +37,7 @@ end
 local custom_action
 custom_action = function(t)
   t.test_available = function()
-    return pcall(function()
-      return require("lapis.cmd.actions." .. tostring(t.name))
-    end)
+    return package_searchpath("lapis.cmd.actions." .. tostring(t.name), package.path)
   end
   t.argparse = function(command)
     do
@@ -62,7 +63,7 @@ local COMMANDS = {
       do
         local _with_0 = command
         _with_0:mutex(_with_0:flag("--nginx", "Generate config for nginx server (default)"), _with_0:flag("--cqueues", "Generate config for cqueues server"))
-        _with_0:mutex(_with_0:flag("--lua", "Generate app template file in Lua (defaul)"), _with_0:flag("--moonscript --moon", "Generate app template file in MoonScript"))
+        _with_0:mutex(_with_0:flag("--lua", "Generate app template file in Lua (default)"), _with_0:flag("--moonscript --moon", "Generate app template file in MoonScript"))
         _with_0:flag("--etlua-config", "Use etlua for templated configuration files (eg. nginx.conf)")
         _with_0:flag("--git", "Generate default .gitignore file")
         _with_0:flag("--tup", "Generate default Tupfile")
@@ -157,17 +158,27 @@ local COMMANDS = {
       "nginx"
     },
     argparse = function(command)
-      return add_environment_argument(command)
+      add_environment_argument(command)
+      return command:flag("--test-config", "Validate the compiled config with nginx -t, even when no server is running to reload")
     end,
     function(self, flags)
-      local write_config_for
-      write_config_for = require("lapis.cmd.nginx").write_config_for
+      local write_config_for, test_config, send_hup, get_pid
+      do
+        local _obj_0 = require("lapis.cmd.nginx")
+        write_config_for, test_config, send_hup, get_pid = _obj_0.write_config_for, _obj_0.test_config, _obj_0.send_hup, _obj_0.get_pid
+      end
       write_config_for(flags.environment)
-      local send_hup
-      send_hup = require("lapis.cmd.nginx").send_hup
-      local pid = send_hup()
+      local pid = get_pid()
+      if pid or flags.test_config then
+        if not (test_config()) then
+          self:fail_with_message("nginx config test failed (see nginx output above)")
+        end
+      end
       if pid then
-        return print(colors("%{green}HUP " .. tostring(pid)))
+        local hup_pid = send_hup()
+        if hup_pid then
+          return print(colors("%{green}HUP " .. tostring(hup_pid)))
+        end
       end
     end
   },
@@ -179,14 +190,19 @@ local COMMANDS = {
       "nginx"
     },
     function(self)
-      local send_hup
-      send_hup = require("lapis.cmd.nginx").send_hup
-      local pid = send_hup()
-      if pid then
-        return print(colors("%{green}HUP " .. tostring(pid)))
-      else
-        return self:fail_with_message("failed to find nginx process")
+      local test_config, send_hup, get_pid
+      do
+        local _obj_0 = require("lapis.cmd.nginx")
+        test_config, send_hup, get_pid = _obj_0.test_config, _obj_0.send_hup, _obj_0.get_pid
       end
+      if not (get_pid()) then
+        self:fail_with_message("failed to find nginx process")
+      end
+      if not (test_config()) then
+        self:fail_with_message("nginx config test failed, not reloading server (see nginx output above)")
+      end
+      local pid = send_hup()
+      return print(colors("%{green}HUP " .. tostring(pid)))
     end
   },
   {
@@ -268,7 +284,8 @@ local COMMANDS = {
       do
         local _with_0 = command
         _with_0:option("--migrations-module", "Module to load for migrations"):argname("<module>"):default("migrations")
-        _with_0:flag("--dry-run", "Immediately roll back after appyling migrations. Forces migrations to run in a transaction")
+        _with_0:option("--statement-timeout", "Set Postgres statement_timeout before migrating to abort slow queries (eg. 5000 or '5s'). Postgres only"):argname("<timeout>")
+        _with_0:flag("--dry-run", "Immediately roll back after applying migrations. Forces migrations to run in a transaction")
         _with_0:option("--transaction"):args("?"):choices({
           "global",
           "individual"
@@ -280,10 +297,13 @@ local COMMANDS = {
     end,
     function(self, args)
       local env = require("lapis.environment")
-      env.push(args.environment, {
-        show_queries = true
-      })
+      env.push(args.environment)
       print(colors("%{bright yellow}Running migrations for environment:%{reset} " .. tostring(args.environment)))
+      if args.statement_timeout then
+        local db = require("lapis.db")
+        assert(db.__type == "postgres", "--statement-timeout is only supported on Postgres (current backend: " .. tostring(db.__type) .. ")")
+        db.query("SET statement_timeout TO " .. tostring(db.escape_literal(args.statement_timeout)))
+      end
       local migrations = require("lapis.db.migrations")
       migrations.run_migrations(require(args.migrations_module), nil, {
         transaction = args.transaction,
@@ -348,7 +368,7 @@ local COMMANDS = {
       do
         local _with_0 = command
         _with_0:argument("path", "Path to request, may include query parameters (eg. /)")
-        _with_0:option("--app-class", "Override default app class module name")
+        _with_0:option("--app-module --app-class", "Override default app module name")
         _with_0:option("--helper", "Module name to require before loading app")
         _with_0:group("Request control", _with_0:option("--method", "HTTP method"):choices({
           "GET",
@@ -367,14 +387,17 @@ local COMMANDS = {
       local set_default_environment
       set_default_environment = require("lapis.environment").set_default_environment
       set_default_environment(args.environment)
+      if not (package.loaded["lapis.http"]) then
+        package.preload["lapis.http"] = function()
+          return require("socket.http")
+        end
+      end
       if args.helper then
         require(args.helper)
       end
-      local config = require("lapis.config").get()
-      local app_module = args.app_class or config.app_class or "app"
-      local app_cls = require(app_module or config.app_class)
-      local mock_request
-      mock_request = require("lapis.spec.request").mock_request
+      local app_cls = require(require("lapis.config").get_app_module(args.app_module))
+      local simulate_request
+      simulate_request = require("lapis.spec.request").simulate_request
       local input_headers, input_cookies
       if args.json then
         input_headers = input_headers or { }
@@ -432,7 +455,7 @@ local COMMANDS = {
         cookies = input_cookies,
         scheme = args.scheme
       }
-      local status, response, headers = assert(mock_request(app_cls, args.path, request_options))
+      local status, response, headers = assert(simulate_request(app_cls, args.path, request_options))
       if args.print_json then
         local to_json
         to_json = require("lapis.util").to_json
@@ -543,6 +566,14 @@ local COMMANDS = {
     name = "eswidget",
     help = "Widget asset compilation and build generation"
   }),
+  custom_action({
+    name = "mcp",
+    help = "Lapis MCP server runtime"
+  }),
+  custom_action({
+    name = "exceptions",
+    help = "Manage tracked exceptions"
+  }),
   {
     name = "debug",
     hidden = true,
@@ -616,6 +647,7 @@ do
       parser:add_help_command()
       parser:option("--environment", "Override the environment name"):argname("<name>")
       parser:option("--config-module", "Override module name to require configuration from (default: config)"):argname("<name>")
+      parser:option("--dir", "Set the working directory for lapis command (requires luafilesystem)")
       parser:flag("--trace", "Show full error trace if lapis command fails")
       for _index_0 = 1, #COMMANDS do
         local _continue_0 = false
@@ -720,12 +752,36 @@ do
           self.default_action
         }
       end
+      local ok, result = parser:pparse(args)
+      if ok then
+        return result
+      end
+      local cmd_name = result:match("unknown command '(.-)'")
+      if cmd_name then
+        local mod_name = "lapis.cmd.actions." .. tostring(cmd_name)
+        if package_searchpath(mod_name, package.path) then
+          local spec = custom_action({
+            name = cmd_name
+          })
+          table.insert(COMMANDS, spec)
+          local command = parser:command(cmd_name)
+          command:handle_options(false)
+          command:argument("sub_command_args", "Arguments to command"):argname("<args>"):args("*")
+          return parser:parse(args)
+        else
+          io.stderr:write("Note: tried to load command from module '" .. tostring(mod_name) .. "'\n")
+        end
+      end
       return parser:parse(args)
     end,
     execute = function(self, args)
       args = self:parse_args(args)
       local action = self:get_command(args.command)
       assert(action, "Failed to find command: " .. tostring(args.command))
+      if args.dir then
+        local lfs = require("lfs")
+        lfs.chdir(args.dir)
+      end
       if args.config_module then
         package.loaded["lapis.config_module_name"] = args.config_module
       end

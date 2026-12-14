@@ -13,13 +13,31 @@ local unescape, escape, escape_pattern, inject_tuples, parse_query_string, encod
 do
   local u = url.unescape
   unescape = function(str)
+    if not (str) then
+      return ""
+    end
     return (u(str))
   end
 end
 do
-  local e = url.escape
+  local format, byte, gsub
+  do
+    local _obj_0 = string
+    format, byte, gsub = _obj_0.format, _obj_0.byte, _obj_0.gsub
+  end
+  local patt = "[^%w%-%._~!%*'%(%)]"
+  local encode_char
+  encode_char = function(c)
+    return format("%%%02X", byte(c))
+  end
   escape = function(str)
-    return (e(str))
+    if not (str) then
+      str = ""
+    end
+    if not (type(str) == "string") then
+      str = tostring(str)
+    end
+    return (gsub(str, patt, encode_char))
   end
 end
 do
@@ -42,19 +60,23 @@ do
     local _obj_0 = require("lpeg")
     C, P, S, Ct = _obj_0.C, _obj_0.P, _obj_0.S, _obj_0.Ct
   end
-  local char = (P(1) - S("=&"))
-  local chunk = C(char ^ 1)
-  local chunk_0 = C(char ^ 0)
-  local tuple = Ct(chunk / unescape * "=" * (chunk_0 / unescape) + chunk)
-  local query = S("?#") ^ -1 * Ct(tuple * (P("&") * tuple) ^ 0)
+  local decode
+  decode = function(str)
+    return unescape((str:gsub("%+", " ")))
+  end
+  local char = P(1) - P("&")
+  local key = C((char - P("=")) ^ 1) / decode
+  local value = C(char ^ 0) / decode
+  local tuple = Ct(key * (P("=") * value) ^ -1)
+  local segment = tuple + char ^ 0
+  local query = S("?#") ^ -1 * Ct(segment * (P("&") * segment) ^ 0) * -1
   parse_query_string = function(str)
-    do
-      local out = query:match(str)
-      if out then
-        inject_tuples(out)
-      end
-      return out
+    local out = query:match(str)
+    if not (out and next(out)) then
+      return nil
     end
+    inject_tuples(out)
+    return out
   end
 end
 encode_query_string = function(t, sep)
@@ -64,14 +86,17 @@ encode_query_string = function(t, sep)
   local _escape = ngx and ngx.escape_uri or escape
   local i = 0
   local buf = { }
-  for k, v in pairs(t) do
+  for key, value in pairs(t) do
     local _continue_0 = false
     repeat
-      if type(k) == "number" and type(v) == "table" then
-        k, v = v[1], v[2]
+      local k, v
+      if type(key) == "number" and type(value) == "table" then
+        k, v = value[1], value[2]
         if v == nil then
           v = true
         end
+      else
+        k, v = key, value
       end
       if v == false then
         _continue_0 = true
@@ -121,25 +146,37 @@ parse_cookie_string = function(str)
   if not (str) then
     return { }
   end
-  local _tbl_0 = { }
-  for key, value in str:gmatch("([^=%s]*)=([^;]*)") do
-    _tbl_0[unescape(key)] = unescape(value)
+  local out = { }
+  for pair in str:gmatch("[^;]+") do
+    local _continue_0 = false
+    repeat
+      local eq = pair:find("=", 1, true)
+      if not (eq) then
+        _continue_0 = true
+        break
+      end
+      out[unescape(trim(pair:sub(1, eq - 1)))] = unescape(pair:sub(eq + 1))
+      _continue_0 = true
+    until true
+    if not _continue_0 then
+      break
+    end
   end
-  return _tbl_0
+  return out
 end
 slugify = function(str)
   return (str:gsub("[%s_]+", "-"):gsub("[^%w%-]+", ""):gsub("-+", "-")):lower()
 end
 underscore = function(str)
-  local words
-  do
-    local _accum_0 = { }
-    local _len_0 = 1
-    for word in str:gmatch("%L*%l+") do
-      _accum_0[_len_0] = word:lower()
-      _len_0 = _len_0 + 1
+  local words = { }
+  local pos = 1
+  while true do
+    local first, last = str:find("%l+", pos)
+    if not (first) then
+      break
     end
-    words = _accum_0
+    words[#words + 1] = str:sub(pos, last):lower()
+    pos = last + 1
   end
   return concat(words, "_")
 end
@@ -249,13 +286,24 @@ json_encodable = function(obj, seen)
   if "table" == _exp_0 then
     if not (seen[obj]) then
       seen[obj] = true
-      local _tbl_0 = { }
-      for k, v in pairs(obj) do
-        if type(k) == "string" or type(k) == "number" then
-          _tbl_0[k] = json_encodable(v)
+      local o
+      do
+        local _tbl_0 = { }
+        for k, v in pairs(obj) do
+          if type(k) == "string" or type(k) == "number" then
+            _tbl_0[k] = json_encodable(v, seen)
+          end
+        end
+        o = _tbl_0
+      end
+      seen[obj] = nil
+      do
+        local mt = getmetatable(obj)
+        if mt then
+          setmetatable(o, mt)
         end
       end
-      return _tbl_0
+      return o
     end
   elseif "userdata" == _exp_0 then
     return encodable_userdata[obj] and obj
@@ -488,11 +536,17 @@ do
     irregulars[k:upper()] = irregulars[k]:upper()
   end
   singularize = function(name)
-    local out = name:gsub("(%w+)$", irregulars)
-    if out ~= name then
-      return out
+    local prefix, word = name:match("^(.*%W)(%w+)$")
+    if not (prefix) then
+      prefix, word = "", name:match("^%w+$")
     end
-    out = name:gsub("[iI][eE]([sS])$", {
+    do
+      local irregular = word and irregulars[word]
+      if irregular then
+        return prefix .. irregular
+      end
+    end
+    local out = name:gsub("[iI][eE]([sS])$", {
       s = "y",
       S = "Y"
     }):gsub("([oO])[eE][sS]$", "%1")

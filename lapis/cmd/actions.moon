@@ -1,5 +1,5 @@
 
-import parse_flags from require "lapis.cmd.util"
+import parse_flags, package_searchpath from require "lapis.cmd.util"
 
 colors = require "ansicolors"
 
@@ -26,7 +26,7 @@ add_environment_argument = (command, summary) ->
 -- action, eg for lapis-annotate and lapis-systemd
 custom_action = (t) ->
   t.test_available = ->
-    pcall -> require "lapis.cmd.actions.#{t.name}"
+    package_searchpath "lapis.cmd.actions.#{t.name}", package.path
 
   t.argparse = (command) ->
     with command
@@ -54,7 +54,7 @@ COMMANDS = {
           \flag "--cqueues", "Generate config for cqueues server"
         )
         \mutex(
-          \flag "--lua", "Generate app template file in Lua (defaul)"
+          \flag "--lua", "Generate app template file in Lua (default)"
           \flag "--moonscript --moon", "Generate app template file in MoonScript"
         )
         \flag "--etlua-config", "Use etlua for templated configuration files (eg. nginx.conf)"
@@ -126,14 +126,26 @@ COMMANDS = {
 
     argparse: (command) ->
       add_environment_argument command
+      command\flag "--test-config", "Validate the compiled config with nginx -t, even when no server is running to reload"
 
     (flags) =>
-      import write_config_for from require "lapis.cmd.nginx"
+      import write_config_for, test_config, send_hup, get_pid from require "lapis.cmd.nginx"
       write_config_for flags.environment
 
-      import send_hup from require "lapis.cmd.nginx"
-      pid = send_hup!
-      print colors "%{green}HUP #{pid}" if pid
+      pid = get_pid!
+
+      -- validate the freshly built config before reloading a running server, so a
+      -- broken config is caught here instead of being silently ignored on HUP.
+      -- --test-config forces the check even when there's no server to reload
+      if pid or flags.test_config
+        unless test_config!
+          @fail_with_message "nginx config test failed (see nginx output above)"
+
+      -- only reload when a server is actually running, otherwise there's nothing
+      -- to HUP and the new config will be picked up on next start
+      if pid
+        hup_pid = send_hup!
+        print colors "%{green}HUP #{hup_pid}" if hup_pid
   }
 
   {
@@ -143,12 +155,16 @@ COMMANDS = {
     context: { "nginx" }
 
     =>
-      import send_hup from require "lapis.cmd.nginx"
-      pid = send_hup!
-      if pid
-        print colors "%{green}HUP #{pid}"
-      else
+      import test_config, send_hup, get_pid from require "lapis.cmd.nginx"
+
+      unless get_pid!
         @fail_with_message "failed to find nginx process"
+
+      unless test_config!
+        @fail_with_message "nginx config test failed, not reloading server (see nginx output above)"
+
+      pid = send_hup!
+      print colors "%{green}HUP #{pid}"
   }
 
   {
@@ -221,16 +237,23 @@ COMMANDS = {
       add_environment_argument command
       with command
         \option("--migrations-module", "Module to load for migrations")\argname("<module>")\default "migrations"
-        \flag("--dry-run", "Immediately roll back after appyling migrations. Forces migrations to run in a transaction")
+        \option("--statement-timeout", "Set Postgres statement_timeout before migrating to abort slow queries (eg. 5000 or '5s'). Postgres only")\argname("<timeout>")
+        \flag("--dry-run", "Immediately roll back after applying migrations. Forces migrations to run in a transaction")
         \option("--transaction")\args("?")\choices({"global", "individual"})\action (args, name, val) ->
           -- flatten the table that's created from args("?")
           args[name] = val[next(val)] or "global"
 
     (args) =>
       env = require "lapis.environment"
-      env.push args.environment, show_queries: true
+      env.push args.environment
 
       print colors "%{bright yellow}Running migrations for environment:%{reset} #{args.environment}"
+
+      if args.statement_timeout
+        db = require "lapis.db"
+        assert db.__type == "postgres",
+          "--statement-timeout is only supported on Postgres (current backend: #{db.__type})"
+        db.query "SET statement_timeout TO #{db.escape_literal args.statement_timeout}"
 
       migrations = require "lapis.db.migrations"
       migrations.run_migrations require(args.migrations_module), nil, {
@@ -300,7 +323,7 @@ COMMANDS = {
     argparse: (command) ->
       with command
         \argument "path", "Path to request, may include query parameters (eg. /)"
-        \option("--app-class", "Override default app class module name")
+        \option("--app-module --app-class", "Override default app module name")
         \option("--helper", "Module name to require before loading app")
 
         \group("Request control"
@@ -323,14 +346,16 @@ COMMANDS = {
       import set_default_environment from require "lapis.environment"
       set_default_environment args.environment
 
+      -- force the http client to socket.http, instead of trying to use ngx
+      unless package.loaded["lapis.http"]
+        package.preload["lapis.http"] = -> require "socket.http"
+
       if args.helper
         require args.helper
 
-      config = require("lapis.config").get!
-      app_module = args.app_class or config.app_class or "app"
-      app_cls = require app_module or config.app_class
+      app_cls = require require("lapis.config").get_app_module args.app_module
 
-      import mock_request from require "lapis.spec.request"
+      import simulate_request from require "lapis.spec.request"
 
       local input_headers, input_cookies
 
@@ -372,7 +397,7 @@ COMMANDS = {
         scheme: args.scheme
       }
 
-      status, response, headers = assert mock_request app_cls, args.path, request_options
+      status, response, headers = assert simulate_request app_cls, args.path, request_options
 
       if args.print_json
         import to_json from require "lapis.util"
@@ -458,6 +483,16 @@ COMMANDS = {
     help: "Widget asset compilation and build generation"
   }
 
+  custom_action {
+    name: "mcp"
+    help: "Lapis MCP server runtime"
+  }
+
+  custom_action {
+    name: "exceptions"
+    help: "Manage tracked exceptions"
+  }
+
   {
     name: "debug"
     hidden: true
@@ -523,6 +558,8 @@ class CommandRunner
 
     parser\option("--environment", "Override the environment name")\argname("<name>")
     parser\option("--config-module", "Override module name to require configuration from (default: config)")\argname("<name>")
+    parser\option "--dir", "Set the working directory for lapis command (requires luafilesystem)"
+
     parser\flag "--trace", "Show full error trace if lapis command fails"
 
     for command_spec in *COMMANDS
@@ -603,6 +640,27 @@ class CommandRunner
     if next(args) == nil
       args = { @default_action }
 
+    ok, result = parser\pparse args
+
+    if ok
+      return result
+
+    -- try to load unknown command as a third-party action module
+    cmd_name = result\match "unknown command '(.-)'"
+    if cmd_name
+      mod_name = "lapis.cmd.actions.#{cmd_name}"
+      if package_searchpath mod_name, package.path
+        spec = custom_action {name: cmd_name}
+        table.insert COMMANDS, spec
+
+        command = parser\command cmd_name
+        command\handle_options false
+        command\argument("sub_command_args", "Arguments to command")\argname("<args>")\args("*")
+        return parser\parse args
+      else
+        io.stderr\write "Note: tried to load command from module '#{mod_name}'\n"
+
+    -- re-run parse to trigger the original error message
     parser\parse args
 
   execute: (args) =>
@@ -610,6 +668,10 @@ class CommandRunner
     action = @get_command args.command
 
     assert action, "Failed to find command: #{args.command}"
+
+    if args.dir
+      lfs = require "lfs"
+      lfs.chdir args.dir
 
     -- override the default config module if specified
     if args.config_module

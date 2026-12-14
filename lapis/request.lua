@@ -12,6 +12,7 @@ do
 end
 local insert
 insert = table.insert
+local MAX_PARAM_DEPTH = 64
 local get_time
 get_time = function(config)
   if ngx then
@@ -92,7 +93,7 @@ do
       elseif "function" == _exp_0 then
         self:write(thing(self.buffer))
       elseif "nil" == _exp_0 then
-        local _ = nil
+        local _scrap_0 = nil
       else
         error("Don't know how to write: (" .. tostring(t) .. ") " .. tostring(thing))
       end
@@ -317,19 +318,46 @@ do
           front = k:match("^([^%[]+)%[")
         end
         if front then
-          local curr = self.params
-          local has_nesting = false
-          for match in k:gmatch("%[([^%]]+)%]") do
-            has_nesting = true
-            local new = curr[front]
-            if type(new) ~= "table" then
-              new = { }
-              curr[front] = new
+          local segments = { }
+          local pos = 1
+          while true do
+            local _continue_0 = false
+            repeat
+              local open = k:find("[", pos, true)
+              if not (open) then
+                break
+              end
+              local close = k:find("]", open + 1, true)
+              if not (close) then
+                break
+              end
+              pos = close + 1
+              if close == open + 1 then
+                _continue_0 = true
+                break
+              end
+              segments[#segments + 1] = k:sub(open + 1, close - 1)
+              if #segments > MAX_PARAM_DEPTH then
+                break
+              end
+              _continue_0 = true
+            until true
+            if not _continue_0 then
+              break
             end
-            curr = new
-            front = match
           end
-          if has_nesting then
+          if segments[1] and #segments <= MAX_PARAM_DEPTH then
+            local curr = self.params
+            for _index_0 = 1, #segments do
+              local segment = segments[_index_0]
+              local new = curr[front]
+              if type(new) ~= "table" then
+                new = { }
+                curr[front] = new
+              end
+              curr = new
+              front = segment
+            end
             curr[front] = v
           else
             self.params[k] = v

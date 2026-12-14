@@ -424,6 +424,43 @@ describe "lapis.db.model", ->
       id: 101
     }, row1
 
+  it "creates model with on_conflict do_nothing", ->
+    mock_query "INSERT", { { id: 101 } }
+
+    class Hi extends Model
+    row = Hi\create { color: "blue" }, on_conflict: "do_nothing"
+
+    assert.same { id: 101, color: "blue" }, row
+
+    assert_queries {
+      [[INSERT INTO "hi" ("color") VALUES ('blue') ON CONFLICT DO NOTHING RETURNING "id"]]
+    }
+
+  it "returns nil when on_conflict do_nothing skips insert", ->
+    mock_query "INSERT", {}
+
+    class Hi extends Model
+    row, err = Hi\create { color: "blue" }, on_conflict: "do_nothing"
+
+    assert.nil row
+    assert.nil err
+
+    assert_queries {
+      [[INSERT INTO "hi" ("color") VALUES ('blue') ON CONFLICT DO NOTHING RETURNING "id"]]
+    }
+
+  it "combines on_conflict with returning *", ->
+    mock_query "INSERT", { { id: 101, color: "gotya" } }
+
+    class Hi extends Model
+    row = Hi\create { color: "blue" }, on_conflict: "do_nothing", returning: "*"
+
+    assert.same { id: 101, color: "gotya" }, row
+
+    assert_queries {
+      [[INSERT INTO "hi" ("color") VALUES ('blue') ON CONFLICT DO NOTHING RETURNING *]]
+    }
+
   it "should refresh model", ->
     class Things extends Model
     mock_query "SELECT", { { id: 123 } }
@@ -1048,6 +1085,78 @@ describe "lapis.db.model", ->
         }
       }, things
 
+    it "fetches by raw dest key with computed source key", ->
+      mock_query "SELECT", {
+        {id: 10, email: "Adam@Example.com", _lapis_include_key_1: "adam@example.com"}
+        {id: 11, email: "BEA@example.com", _lapis_include_key_1: "bea@example.com"}
+      }
+
+      things = {things[1], things[2]}
+      things[1].emails = {"Adam@Example.com", "missing@example.com"}
+      things[2].emails = {"BEA@example.com"}
+
+      ThingItems\include_in things, {
+        [db.raw "lower(email)"]: (thing) ->
+          db.list [e\lower! for e in *thing.emails]
+      }, {
+        as: "users"
+        many: true
+      }
+
+      assert_queries {
+        [[SELECT *, (lower(email)) AS "_lapis_include_key_1" FROM "thing_items" WHERE lower(email) IN ('adam@example.com', 'missing@example.com', 'bea@example.com')]]
+      }
+
+      -- the internal alias column is stripped from the loaded rows
+      assert.same {
+        { id: 10, email: "Adam@Example.com" }
+      }, things[1].users
+
+      assert.same {
+        { id: 11, email: "BEA@example.com" }
+      }, things[2].users
+
+    it "fetches singular result by raw dest key", ->
+      mock_query "SELECT", {
+        {id: 10, email: "Adam@Example.com", _lapis_include_key_1: "adam@example.com"}
+        {id: 11, email: "BEA@example.com", _lapis_include_key_1: "bea@example.com"}
+      }
+
+      things = {things[1], things[2], things[3]}
+      things[1].email = "adam@EXAMPLE.com"
+      things[2].email = "Bea@Example.Com"
+      things[3].email = "missing@example.com"
+
+      ThingItems\include_in things, {
+        [db.raw "lower(email)"]: (thing) -> thing.email\lower!
+      }, as: "user"
+
+      assert_queries {
+        [[SELECT *, (lower(email)) AS "_lapis_include_key_1" FROM "thing_items" WHERE lower(email) IN ('adam@example.com', 'bea@example.com', 'missing@example.com')]]
+      }
+
+      assert.same { id: 10, email: "Adam@Example.com" }, things[1].user
+      assert.same { id: 11, email: "BEA@example.com" }, things[2].user
+      assert.same nil, things[3].user
+
+    it "fetches by raw dest key with column source key and fields", ->
+      mock_query "SELECT", {
+        {id: "101", name: "one", _lapis_include_key_1: 101}
+        {id: "104", name: "four", _lapis_include_key_1:104}
+      }
+
+      ThingItems\include_in things, {
+        [db.raw "id::integer"]: "thing_id"
+      }, as: "thing_item", fields: "id, name"
+
+      assert_queries {
+        [[SELECT id, name, (id::integer) AS "_lapis_include_key_1" FROM "thing_items" WHERE id::integer IN (101, 102, 103, 104, 105)]]
+      }
+
+      assert.same { id: "101", name: "one" }, things[1].thing_item
+      assert.same nil, things[2].thing_item
+      assert.same { id: "104", name: "four" }, things[4].thing_item
+
   describe "include_in with composite keys", ->
     local Things, ThingItems, things
 
@@ -1250,6 +1359,336 @@ describe "lapis.db.model", ->
       assert.same thing_items[3], things[4].thing_item
       assert.same nil, things[5].thing_item
 
+    it "with raw key", ->
+      mock_query "SELECT", {
+        {id: 51, alpha_id: 100, email: "Adam@X.com", _lapis_include_key_1: "adam@x.com"}
+        {id: 52, alpha_id: 101, email: "BEA@x.com", _lapis_include_key_1: "bea@x.com"}
+      }
+
+      things = {things[1], things[2], things[3]}
+      things[1].email = "adam@X.COM"
+      things[2].email = "Bea@X.com"
+      things[3].email = "Cat@X.com"
+
+      ThingItems\include_in things, {
+        "alpha_id"
+        [db.raw "lower(email)"]: (thing) -> thing.email\lower!
+      }
+
+      assert_queries {
+        [[SELECT *, (lower(email)) AS "_lapis_include_key_1" FROM "thing_items" WHERE ("alpha_id", lower(email)) IN ((100, 'adam@x.com'), (101, 'bea@x.com'), (101, 'cat@x.com'))]]
+      }
+
+      assert.same { id: 51, alpha_id: 100, email: "Adam@X.com" }, things[1].thing_item
+      assert.same { id: 52, alpha_id: 101, email: "BEA@x.com" }, things[2].thing_item
+      assert.same nil, things[3].thing_item
+
+    it "with raw key and many", ->
+      mock_query "SELECT", {
+        {id: 61, alpha_id: 101, email: "BEA@x.com", _lapis_include_key_1: "bea@x.com"}
+        {id: 62, alpha_id: 101, email: "bea@X.COM", _lapis_include_key_1: "bea@x.com"}
+      }
+
+      things = {things[2], things[3]}
+      things[1].email = "Bea@X.com"
+      things[2].email = "Cat@X.com"
+
+      ThingItems\include_in things, {
+        "alpha_id"
+        [db.raw "lower(email)"]: (thing) -> thing.email\lower!
+      }, many: true
+
+      assert_queries {
+        [[SELECT *, (lower(email)) AS "_lapis_include_key_1" FROM "thing_items" WHERE ("alpha_id", lower(email)) IN ((101, 'bea@x.com'), (101, 'cat@x.com'))]]
+      }
+
+      assert.same {
+        { id: 61, alpha_id: 101, email: "BEA@x.com" }
+        { id: 62, alpha_id: 101, email: "bea@X.COM" }
+      }, things[1].thing_items
+
+      assert.same {}, things[2].thing_items
+
+  describe "include_in with list keys", ->
+    local Things, Items
+
+    before_each ->
+      class Things extends Model
+      class Items extends Model
+
+    it "with basic list keys", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20, 30} }
+        Things\load { id: 2, item_ids: db.list {20, 40} }
+        Things\load { id: 3, item_ids: db.list {50} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+        { id: 30, name: "Item 30" }
+        { id: 40, name: "Item 40" }
+        { id: 50, name: "Item 50" }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items"
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20, 30, 40, 50)]]
+      }
+
+      -- Check first thing has items 10, 20, 30
+      assert.same {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+        { id: 30, name: "Item 30" }
+      }, things[1].items
+
+      -- Check second thing has items 20, 40
+      assert.same {
+        { id: 20, name: "Item 20" }
+        { id: 40, name: "Item 40" }
+      }, things[2].items
+
+      -- Check third thing has item 50
+      assert.same {
+        { id: 50, name: "Item 50" }
+      }, things[3].items
+
+    it "with computed list key and value option", ->
+      things = {
+        Things\load { id: 1, item_ids: {10, 20} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+      }
+
+      Items\include_in things, {
+        id: (thing) -> db.list thing.item_ids
+      }, many: true, as: "items", value: (item) -> item.name
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20)]]
+      }
+
+      assert.same {
+        "Item 10"
+        "Item 20"
+      }, things[1].items
+
+    it "with empty list", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {} }
+        Things\load { id: 2, item_ids: db.list {10} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items"
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10)]]
+      }
+
+      -- Empty list should get empty array
+      assert.same {}, things[1].items
+      -- Second should have one item
+      assert.same {
+        { id: 10, name: "Item 10" }
+      }, things[2].items
+
+    it "with overlapping IDs between records", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20} }
+        Things\load { id: 2, item_ids: db.list {20, 30} }
+        Things\load { id: 3, item_ids: db.list {10, 30} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+        { id: 30, name: "Item 30" }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items"
+
+      -- Should deduplicate and only query once for each unique ID
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20, 30)]]
+      }
+
+      -- All things should have their respective items
+      assert.same {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+      }, things[1].items
+      assert.same {
+        { id: 20, name: "Item 20" }
+        { id: 30, name: "Item 30" }
+      }, things[2].items
+      assert.same {
+        { id: 10, name: "Item 10" }
+        { id: 30, name: "Item 30" }
+      }, things[3].items
+
+    -- NOTE: nil in db.list is undefined behavior but we should at least avoid crashing
+    it "with list containing nil values", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, nil, 20, nil, 30} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+        { id: 30, name: "Item 30" }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items"
+
+      -- ipairs behavior with nil values varies between Lua implementations
+      if jit
+        assert.truthy things[1].items
+      else
+        assert_queries {
+          [[SELECT * FROM "items" WHERE "id" IN (10, 20, 30)]]
+        }
+
+        assert.same {
+          { id: 10, name: "Item 10" }
+          { id: 20, name: "Item 20" }
+          { id: 30, name: "Item 30" }
+        }, things[1].items
+
+    it "with mixed list and single values", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20} }
+        Things\load { id: 2, item_ids: 30 }  -- Single value
+        Things\load { id: 3, item_ids: db.list {40} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+        { id: 30, name: "Item 30" }
+        { id: 40, name: "Item 40" }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items"
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20, 30, 40)]]
+      }
+
+      assert.same {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+      }, things[1].items
+
+      assert.same {
+        { id: 30, name: "Item 30" }
+      }, things[2].items
+
+      assert.same {
+        { id: 40, name: "Item 40" }
+      }, things[3].items
+
+    it "with where clause", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20, 30} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10", active: true }
+        { id: 30, name: "Item 30", active: true }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items", where: { active: true }
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20, 30) AND "active"]]
+      }
+
+      -- Should only get items that match where clause
+      assert.same {
+        { id: 10, name: "Item 10", active: true }
+        { id: 30, name: "Item 30", active: true }
+      }, things[1].items
+
+    it "with fields option", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items", fields: "id, name"
+
+      assert_queries {
+        [[SELECT id, name FROM "items" WHERE "id" IN (10, 20)]]
+      }
+
+    it "with order option", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20} }
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items", order: "name desc"
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20) ORDER BY name desc]]
+      }
+
+    it "takes first item when not using many", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20} }
+      }
+
+      mock_query "SELECT", {
+        { id: 30, name: "Item 30" }
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+      }
+
+      Items\include_in things, "item_ids", as: "first_item"
+
+      assert_queries {
+        [[SELECT * FROM "items" WHERE "id" IN (10, 20)]]
+      }
+
+      assert.same {
+       id: 10, name: "Item 10"
+      }, things[1].first_item
+
+    it "with some IDs not found", ->
+      things = {
+        Things\load { id: 1, item_ids: db.list {10, 20, 999} }
+        Things\load { id: 1, item_ids: db.list {344} }
+      }
+
+      mock_query "SELECT", {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+        -- ID 999, 344 not in results
+      }
+
+      Items\include_in things, "item_ids", many: true, as: "items"
+
+      -- Should only include found items
+      assert.same {
+        { id: 10, name: "Item 10" }
+        { id: 20, name: "Item 20" }
+      }, things[1].items
+
+      assert.same {
+      }, things[2].items
+
   describe "constraints", ->
     it "should prevent update/insert for failed constraint", ->
       mock_query "INSERT", { { id: 101 } }
@@ -1442,5 +1881,4 @@ describe "lapis.db.model", ->
 
       assert.same "itworks", Ones\get_relation_model "Twos"
       assert.same "definitelyworks", Ones\get_relation_model "Users"
-
 

@@ -744,71 +744,73 @@ do
       source_key = _memoize1(source_key)
       computed_source_key = true
     end
-    local include_ids
-    do
-      local _accum_0 = { }
-      local _len_0 = 1
-      for _index_0 = 1, #other_records do
-        local _continue_0 = false
-        repeat
-          local record = other_records[_index_0]
-          if skip_included then
-            if for_relation then
-              if relation_is_loaded(record, for_relation) then
-                _continue_0 = true
-                break
-              end
-            else
-              if record[field_name] ~= nil then
-                _continue_0 = true
-                break
-              end
-            end
-          end
-          local _value_0
-          if composite_foreign_key then
-            local tuple
-            do
-              local _accum_1 = { }
-              local _len_1 = 1
-              for _index_1 = 1, #source_key do
-                local k = source_key[_index_1]
-                if type(k) == "function" then
-                  _accum_1[_len_1] = k(record) or self.db.NULL
-                else
-                  _accum_1[_len_1] = record[k] or self.db.NULL
-                end
-                _len_1 = _len_1 + 1
-              end
-              tuple = _accum_1
-            end
-            if _all_same(tuple, self.db.NULL) then
+    local include_ids = { }
+    local has_list_source_key = false
+    for _index_0 = 1, #other_records do
+      local _continue_0 = false
+      repeat
+        local record = other_records[_index_0]
+        if skip_included then
+          if for_relation then
+            if relation_is_loaded(record, for_relation) then
               _continue_0 = true
               break
             end
-            _value_0 = self.db.list(tuple)
           else
-            local id
-            if computed_source_key then
-              id = source_key(record)
-            else
-              id = record[source_key]
-            end
-            if not (id) then
+            if record[field_name] ~= nil then
               _continue_0 = true
               break
             end
-            _value_0 = id
           end
-          _accum_0[_len_0] = _value_0
-          _len_0 = _len_0 + 1
-          _continue_0 = true
-        until true
-        if not _continue_0 then
-          break
         end
+        if composite_foreign_key then
+          local tuple
+          do
+            local _accum_0 = { }
+            local _len_0 = 1
+            for _index_1 = 1, #source_key do
+              local k = source_key[_index_1]
+              if type(k) == "function" then
+                _accum_0[_len_0] = k(record) or self.db.NULL
+              else
+                _accum_0[_len_0] = record[k] or self.db.NULL
+              end
+              _len_0 = _len_0 + 1
+            end
+            tuple = _accum_0
+          end
+          if _all_same(tuple, self.db.NULL) then
+            _continue_0 = true
+            break
+          end
+          table.insert(include_ids, self.db.list(tuple))
+        else
+          local id
+          if computed_source_key then
+            id = source_key(record)
+          else
+            id = record[source_key]
+          end
+          if not (id) then
+            _continue_0 = true
+            break
+          end
+          if self.db.is_list(id) then
+            has_list_source_key = true
+            local _list_0 = id[1]
+            for _index_1 = 1, #_list_0 do
+              local item = _list_0[_index_1]
+              table.insert(include_ids, item)
+            end
+          else
+            table.insert(include_ids, id)
+          end
+        end
+        _continue_0 = true
+      until true
+      if not _continue_0 then
+        break
       end
-      include_ids = _accum_0
     end
     if next(include_ids) then
       if composite_foreign_key then
@@ -821,6 +823,45 @@ do
         find_by_fields = self.db.list(dest_key)
       else
         find_by_fields = dest_key
+      end
+      local aliased_fields
+      local alias_raw_key
+      alias_raw_key = function(key)
+        aliased_fields = aliased_fields or { }
+        local name = "_lapis_include_key_" .. tostring(#aliased_fields + 1)
+        insert(aliased_fields, name)
+        fields = tostring(fields) .. ", (" .. tostring(key[1]) .. ") AS " .. tostring(self.db.escape_identifier(name))
+        return name
+      end
+      local dest_fields
+      if composite_foreign_key then
+        do
+          local _accum_0 = { }
+          local _len_0 = 1
+          for _index_0 = 1, #dest_key do
+            local k = dest_key[_index_0]
+            if self.db.is_raw(k) then
+              _accum_0[_len_0] = alias_raw_key(k)
+            else
+              _accum_0[_len_0] = k
+            end
+            _len_0 = _len_0 + 1
+          end
+          dest_fields = _accum_0
+        end
+      elseif self.db.is_raw(dest_key) then
+        dest_fields = alias_raw_key(dest_key)
+      else
+        dest_fields = dest_key
+      end
+      local strip_aliased_fields
+      if aliased_fields then
+        strip_aliased_fields = function(t)
+          for _index_0 = 1, #aliased_fields do
+            local f = aliased_fields[_index_0]
+            t[f] = nil
+          end
+        end
       end
       local tbl_name = self.db.escape_identifier(self:table_name())
       local clause = {
@@ -862,6 +903,10 @@ do
         local res = self.db.select(query)
         if res then
           local records = { }
+          local ordered_records
+          if has_list_source_key then
+            ordered_records = { }
+          end
           for _index_0 = 1, #res do
             local t = res[_index_0]
             local row
@@ -875,18 +920,24 @@ do
             end
             if many then
               if composite_foreign_key then
-                local array = _get(records, _fields(t, dest_key))
+                local array = _get(records, _fields(t, dest_fields))
                 if array then
                   insert(array, row)
                 else
                   _put(records, {
                     row
-                  }, _fields(t, dest_key))
+                  }, _fields(t, dest_fields))
                 end
               else
-                local t_key = t[dest_key]
+                local t_key = t[dest_fields]
                 if not (t_key) then
-                  error("Model.include_in: query returnd a row that is missing the joining field (" .. tostring(tbl_name) .. ": " .. tostring(dest_key) .. ")")
+                  error("Model.include_in: query returned a row that is missing the joining field (" .. tostring(tbl_name) .. ": " .. tostring(dest_fields) .. ")")
+                end
+                if ordered_records then
+                  insert(ordered_records, {
+                    t_key,
+                    row
+                  })
                 end
                 if records[t_key] == nil then
                   records[t_key] = { }
@@ -895,10 +946,20 @@ do
               end
             else
               if composite_foreign_key then
-                _put(records, row, _fields(t, dest_key))
+                _put(records, row, _fields(t, dest_fields))
               else
-                records[t[dest_key]] = row
+                local t_key = t[dest_fields]
+                if ordered_records then
+                  insert(ordered_records, {
+                    t_key,
+                    row
+                  })
+                end
+                records[t_key] = row
               end
+            end
+            if strip_aliased_fields then
+              strip_aliased_fields(t)
             end
           end
           if composite_foreign_key then
@@ -918,7 +979,71 @@ do
               else
                 ref_value = other[source_key]
               end
-              other[field_name] = records[ref_value]
+              if self.db.is_list(ref_value) then
+                local list_value_set
+                do
+                  local _tbl_0 = { }
+                  local _list_0 = ref_value[1]
+                  for _index_1 = 1, #_list_0 do
+                    local k = _list_0[_index_1]
+                    if k ~= nil then
+                      _tbl_0[k] = true
+                    end
+                  end
+                  list_value_set = _tbl_0
+                end
+                if many then
+                  local matched_results
+                  do
+                    local _accum_0 = { }
+                    local _len_0 = 1
+                    for _index_1 = 1, #ordered_records do
+                      local _continue_0 = false
+                      repeat
+                        local _des_0 = ordered_records[_index_1]
+                        local t_key, row
+                        t_key, row = _des_0[1], _des_0[2]
+                        if not (list_value_set[t_key]) then
+                          _continue_0 = true
+                          break
+                        end
+                        local _value_0 = row
+                        _accum_0[_len_0] = _value_0
+                        _len_0 = _len_0 + 1
+                        _continue_0 = true
+                      until true
+                      if not _continue_0 then
+                        break
+                      end
+                    end
+                    matched_results = _accum_0
+                  end
+                  other[field_name] = matched_results
+                else
+                  for _index_1 = 1, #ordered_records do
+                    local _continue_0 = false
+                    repeat
+                      do
+                        local _des_0 = ordered_records[_index_1]
+                        local t_key, row
+                        t_key, row = _des_0[1], _des_0[2]
+                        if not (list_value_set[t_key]) then
+                          _continue_0 = true
+                          break
+                        end
+                        other[field_name] = row
+                        break
+                      end
+                      _continue_0 = true
+                    until true
+                    if not _continue_0 then
+                      break
+                    end
+                  end
+                end
+              else
+                other[field_name] = records[ref_value]
+              end
               if many and not other[field_name] then
                 other[field_name] = { }
               end
@@ -1055,13 +1180,22 @@ do
         break
       end
     end
+    local on_conflict = opts and opts.on_conflict
     local res
-    if returning then
+    if on_conflict then
+      returning = returning or {
+        self:primary_keys()
+      }
+      res = self.db.insert(self:table_name(), values, {
+        on_conflict = on_conflict,
+        returning = returning
+      })
+    elseif returning then
       res = self.db.insert(self:table_name(), values, unpack(returning))
     else
       res = self.db.insert(self:table_name(), values, self:primary_keys())
     end
-    if res then
+    if res and res[1] then
       if returning and not return_all then
         for _index_0 = 1, #returning do
           local k = returning[_index_0]
@@ -1077,6 +1211,8 @@ do
         end
       end
       return self:load(values)
+    elseif on_conflict then
+      return nil
     else
       return nil, "Failed to create " .. tostring(self.__name)
     end
